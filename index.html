@@ -3122,7 +3122,7 @@ async function loadApplications() {
 function viewApplication(idx) {
     const app = window._appCache[idx];
     if (!app) return;
-    const content = `<p><strong>Student:</strong> ${app.studentName} (S/O ${app.fatherName})</p>
+    const content = `<p><strong>Student:</strong> ${app.studentName} (Father: ${app.fatherName})</p>
         <p><strong>Class:</strong> ${app.class}-${app.section} | <strong>Days:</strong> ${app.days||'-'}</p>
         <p><strong>Reason:</strong> ${app.applicationFor||''}</p><hr style="margin:10px 0;">
         ${createSelect('app-status', 'Update Status', ['Approved', 'Rejected'])}
