@@ -2541,7 +2541,7 @@ async function showAttendanceModal() {
         showInfoPopup('Restricted', 'No class assigned to you in Class_Teacher.', 'error'); return;
     }
     const students = await fetchStudentsForClass(teacherAssignedClass.class, teacherAssignedClass.section, currentSession);
-    const opts = students.map(s => ({ value: s.studentID, text: `${s.studentID} - ${s.studentName} (S/O ${s.fatherName})` }));
+    const opts = students.map(s => ({ value: s.studentID, text: `${s.studentID} - ${s.studentName} (Father: ${s.fatherName})` }));
     const content = `<p style="font-size:0.85rem;color:var(--primary);font-weight:600;margin-bottom:10px;"><i class="fas fa-shield-alt"></i> Restricted to your assigned class: ${teacherAssignedClass.class} - ${teacherAssignedClass.section}</p>
         <div class="filter-bar">
             ${createInput('att-student-id', 'Student ID (My Class)', 'text', '', true, 'list="my-class-students-dl" placeholder="Enter or pick Student ID"')}
