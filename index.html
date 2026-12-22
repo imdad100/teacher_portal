@@ -916,6 +916,7 @@ const menuButtons = [
     { id: 'ID-Card', caption: 'ID Card', icon: 'fas fa-id-badge' },
     { id: 'Add-Videos', caption: 'Add Videos', icon: 'fas fa-video' }
 ];
+
 // =========================================================================
 // 3. ROBUST MULTI-FORMAT DATE HELPERS (PAKISTAN TIMEZONE)
 // =========================================================================
@@ -1336,8 +1337,37 @@ async function executeQueuedAction(item) {
             return true;
         }
         case 'marks_update': {
-            for (const u of p.updates) {
-                await sb.from('Exam_Marks_Sheet').update(u.fields).eq('id', u.id);
+            const chunkSize = 10;
+            for (let i = 0; i < p.updates.length; i += chunkSize) {
+                const batch = p.updates.slice(i, i + chunkSize);
+                await Promise.all(batch.map(async (u) => {
+                    const runUpdate = async (fieldsToSave) => {
+                        let query = sb.from('Exam_Marks_Sheet').update(fieldsToSave);
+                        if (u.pkCol && u.id !== undefined && u.id !== null && u.id !== '') {
+                            query = query.eq(u.pkCol, u.id);
+                        } else if (u.matchFilter) {
+                            Object.entries(u.matchFilter).forEach(([col, val]) => {
+                                if (val !== undefined && val !== null) query = query.eq(col, val);
+                            });
+                        } else {
+                            throw new Error('Missing row identifier for Exam_Marks_Sheet update.');
+                        }
+                        return await query.select();
+                    };
+
+                    let { data, error } = await runUpdate(u.fields);
+
+                    if (error && error.code === '22P02' && u.numericFallbackFields) {
+                        const retry = await runUpdate(u.numericFallbackFields);
+                        data = retry.data;
+                        error = retry.error;
+                    }
+
+                    if (error) throw error;
+                    if (!data || data.length === 0) {
+                        throw new Error('Marks could not be updated (0 rows affected). Please check Supabase UPDATE RLS policy or row ID.');
+                    }
+                }));
             }
             return true;
         }
@@ -1515,6 +1545,7 @@ function formatCnicOnInput(e) {
     if (v.length > 5) v = v.substring(0, 5) + '-' + (v.length > 12 ? v.substring(5, 12) + '-' + v.substring(12) : v.substring(5));
     e.target.value = v;
 }
+
 // =========================================================================
 // 7. INITIALIZE INSTITUTE DATA, LOGIN HISTORY & AUTHENTICATION
 // =========================================================================
@@ -2161,6 +2192,7 @@ function showTimetableModal() {
         : '<p style="text-align:center;">No timetable assigned.</p>';
     showModal('Your Timetable', html);
 }
+
 // =========================================================================
 // 9. ATTENDANCE MODULE (STRICT NO DUPLICATE WITH SAVEDBY NAME, RADIO & REMARKS POPUPS)
 // =========================================================================
@@ -2772,6 +2804,7 @@ function confirmDeleteSyllabus(id) {
         showSuccessPopup('Deleted!', 'Syllabus deleted.', loadSyllabusHistory);
     });
 }
+
 // =========================================================================
 // 12. STUDENT PERFORMANCE
 // =========================================================================
@@ -3384,13 +3417,29 @@ async function saveSummerTaskToSheet() {
         showSuccessPopup('Saved!', 'Summer Task saved successfully!', () => closeModal(null, true));
     } catch (err) { showLoader(false); showInfoPopup('Error', err.message || err, 'error'); }
 }
+
 // =========================================================================
-// 17. MARKS ENTRY (DISABLED WHEN 'A' + REMARKS = 'Absent')
+// 17. MARKS ENTRY (DISABLED WHEN attendance=Absent + AUTO SCHEMA DETECTION)
 // =========================================================================
+function findMarksCol(cols, candidates) {
+    for (const c of candidates) {
+        if (cols.includes(c)) return c;
+    }
+    const lowerMap = {};
+    cols.forEach(k => { lowerMap[k.toLowerCase()] = k; });
+    for (const c of candidates) {
+        if (lowerMap[c.toLowerCase()]) return lowerMap[c.toLowerCase()];
+    }
+    return null;
+}
+
 async function showMarksEntryDashboard() {
     showModal('Marks Entry Dashboard', '<div id="exam-list-container"><p style="text-align:center;">Loading your exams...</p></div>', false, false);
     try {
-        const { data, error } = await sb.from('Exam_Date_Sheet').select('*').ilike('teacher_name', currentEmployeeData.employeeName);
+        const { data, error } = await sb.from('Exam_Date_Sheet')
+            .select('*')
+            .ilike('teacher_name', currentEmployeeData.employeeName)
+            .order('id', { ascending: true });
         if (error) throw error;
         if (!data || data.length === 0) { $('exam-list-container').innerHTML = '<p style="text-align:center;">No assigned exams found.</p>'; return; }
 
@@ -3440,6 +3489,28 @@ function renderMarksTable(students, examData) {
     const pMax = parseFloat(examData.practical_marks) || 0;
     const totalMax = tMax + pMax;
 
+    const sample = students[0] || {};
+    const cols = Object.keys(sample);
+    const theoryCol = findMarksCol(cols, ['theory_obt', 'Theory_Obt', 'theory_obtained']) || 'theory_obt';
+    const practCol = findMarksCol(cols, ['practical_obt', 'Practical_Obt', 'viva_obt', 'practical_obtained']) || 'practical_obt';
+    const colMap = {
+        pk: findMarksCol(cols, ['id', 'ID', 'Id', 'marks_id', 'sr_no']),
+        roll: findMarksCol(cols, ['roll_no', 'Roll_No', 'rollNo', 'student_id']) || 'roll_no',
+        theory: theoryCol,
+        pract: practCol,
+        total: findMarksCol(cols, ['total_obt', 'Total_Obt', 'obtained_marks']) || 'total_obt',
+        pct: findMarksCol(cols, ['percentage', 'Percentage']) || 'percentage',
+        pf: findMarksCol(cols, ['passed_failed', 'Passed_Failed', 'result', 'status']) || 'passed_failed',
+        savedBy: findMarksCol(cols, ['online_marks_saved_by', 'Online_Marks_Saved_By', 'marks_saved_by', 'saved_by']),
+        remarks: findMarksCol(cols, ['Remarks', 'remarks', 'REMARKS']),
+        attn: findMarksCol(cols, ['attendance', 'Attendance', 'ATTENDANCE', 'attn_status']),
+        theoryIsNum: students.some(r => typeof r[theoryCol] === 'number'),
+        practIsNum: students.some(r => typeof r[practCol] === 'number'),
+        cols
+    };
+    window._marksColMap = colMap;
+    window._marksExamContext = examData;
+
     let html = `<div class="exam-info-header">
         <div><span class="exam-info-label">Class</span><strong>${examData.class}-${examData.section}</strong></div>
         <div><span class="exam-info-label">Subject</span><strong>${examData.subject_name}</strong></div>
@@ -3454,25 +3525,32 @@ function renderMarksTable(students, examData) {
         html += '<tr><td colspan="6" style="text-align:center;">No students found in Exam_Marks_Sheet.</td></tr>';
     } else {
         students.forEach((s, i) => {
-            const rawT = String(s.theory_obt ?? '').trim();
-            const rawP = String(s.practical_obt ?? '').trim();
-            const isAttAbsent = String(s.attendance || '').trim().toLowerCase() === 'absent';
+            const rowId = colMap.pk ? (s[colMap.pk] ?? '') : '';
+            const rawAttn = String(colMap.attn ? (s[colMap.attn] ?? '') : (s.attendance ?? s.Attendance ?? '')).trim().toLowerCase();
+            const isAttAbsent = rawAttn === 'absent' || rawAttn === 'a';
+            const isAttPresent = rawAttn === 'present' || rawAttn === 'p';
+
+            const rawT = String(s[colMap.theory] ?? '').trim();
+            const rawP = String(s[colMap.pract] ?? '').trim();
             const isTheoryA = rawT.toUpperCase() === 'A';
             const isPractA = rawP.toUpperCase() === 'A';
-            const disTheory = isAttAbsent || isTheoryA;
-            const disPract = isAttAbsent || isPractA;
+
+            const disTheory = isAttAbsent || (!isAttPresent && isTheoryA);
+            const disPract = isAttAbsent || (!isAttPresent && isPractA);
+
             const theoryVal = disTheory ? 'A' : rawT;
             const practVal = disPract ? 'A' : rawP;
-            const totalVal = (disTheory && disPract) ? 'A' : ((theoryVal === 'A' ? 0 : (parseFloat(theoryVal)||0)) + (practVal === 'A' ? 0 : (parseFloat(practVal)||0)));
-            const existingRem = String(s.Remarks ?? s.remarks ?? '').trim();
-            const remarksVal = (isAttAbsent || isTheoryA || isPractA) ? (existingRem || 'Absent') : existingRem;
+            const totalVal = (disTheory && disPract) ? 'A' : ((theoryVal === 'A' ? 0 : (parseFloat(theoryVal) || 0)) + (practVal === 'A' ? 0 : (parseFloat(practVal) || 0)));
+            const existingRem = String((colMap.remarks ? s[colMap.remarks] : (s.Remarks ?? s.remarks)) ?? '').trim();
+            const remarksVal = (isAttAbsent || disTheory || disPract) ? (existingRem || 'Absent') : existingRem;
+            const absentBadge = isAttAbsent ? ` <span style="display:inline-block;padding:1px 6px;border-radius:4px;background:#fee2e2;color:#b91c1c;font-size:0.7rem;font-weight:700;">Absent</span>` : '';
 
-            html += `<tr data-row-id="${s.id}" data-total-marks="${s.total_marks || totalMax}" data-passing-marks="${s.passing_marks || examData.passing_marks || 0}">
-                <td>${i+1}</td><td>${s.roll_no ?? ''}</td>
-                <td><input type="text" class="marks-input theory-in" value="${theoryVal}" ${disTheory ? 'disabled' : ''} oninput="validateMarks(this, ${tMax})"></td>
-                <td><input type="text" class="marks-input viva-in" value="${practVal}" ${disPract ? 'disabled' : ''} oninput="validateMarks(this, ${pMax})"></td>
+            html += `<tr data-row-id="${escapeHtml(rowId)}" data-roll-no="${escapeHtml(s[colMap.roll] ?? '')}" data-absent="${isAttAbsent ? '1' : '0'}" data-total-marks="${s.total_marks || totalMax}" data-passing-marks="${s.passing_marks || examData.passing_marks || 0}">
+                <td>${i+1}</td><td>${s[colMap.roll] ?? ''}${absentBadge}</td>
+                <td><input type="text" class="marks-input theory-in" value="${escapeHtml(theoryVal)}" ${disTheory ? 'disabled title="Disabled because attendance is Absent"' : ''} oninput="validateMarks(this, ${tMax})"></td>
+                <td><input type="text" class="marks-input viva-in" value="${escapeHtml(practVal)}" ${disPract ? 'disabled title="Disabled because attendance is Absent"' : ''} oninput="validateMarks(this, ${pMax})"></td>
                 <td class="total-cell">${totalVal}</td>
-                <td><input type="text" class="form-control remarks-in" style="padding:5px;min-width:140px;" value="${remarksVal.replace(/"/g,'&quot;')}" placeholder="Enter remarks"></td>
+                <td><input type="text" class="form-control remarks-in" style="padding:5px;min-width:140px;" value="${escapeHtml(remarksVal)}" placeholder="Enter remarks"></td>
             </tr>`;
         });
     }
@@ -3502,10 +3580,20 @@ function updateRowTotal(input) {
 function saveMarksChanges() {
     const rows = Array.from(document.querySelectorAll('#marks-table tbody tr[data-row-id]'));
     if (rows.length === 0) return;
+
+    const colMap = window._marksColMap || {
+        pk: 'id', roll: 'roll_no', theory: 'theory_obt', pract: 'practical_obt',
+        total: 'total_obt', pct: 'percentage', pf: 'passed_failed',
+        savedBy: 'online_marks_saved_by', remarks: 'remarks', cols: []
+    };
+    const examData = window._marksExamContext || {};
+    const hasCol = (c) => !colMap.cols || colMap.cols.length === 0 || colMap.cols.includes(c);
+
     let hasErr = false;
     const updates = rows.map(tr => {
         const tIn = tr.querySelector('.theory-in'), vIn = tr.querySelector('.viva-in'), rIn = tr.querySelector('.remarks-in');
         if (tIn.classList.contains('error') || vIn.classList.contains('error')) hasErr = true;
+
         const tObt = tIn.value.trim(), pObt = vIn.value.trim();
         const tNum = tObt.toUpperCase() === 'A' ? 0 : (parseFloat(tObt) || 0);
         const pNum = pObt.toUpperCase() === 'A' ? 0 : (parseFloat(pObt) || 0);
@@ -3514,22 +3602,46 @@ function saveMarksChanges() {
         const passMarks = parseFloat(tr.dataset.passingMarks) || 0;
         const pct = totMax > 0 ? ((totObt / totMax) * 100).toFixed(2) : '0.00';
         const pf = totObt >= passMarks ? 'Passed' : 'Failed';
+
+        const fields = {};
+        if (hasCol(colMap.theory)) fields[colMap.theory] = tObt === '' ? (colMap.theoryIsNum ? null : '') : tObt;
+        if (hasCol(colMap.pract)) fields[colMap.pract] = pObt === '' ? (colMap.practIsNum ? null : '') : pObt;
+        if (hasCol(colMap.total)) fields[colMap.total] = totObt;
+        if (hasCol(colMap.pct)) fields[colMap.pct] = pct;
+        if (hasCol(colMap.pf)) fields[colMap.pf] = pf;
+        if (colMap.savedBy && hasCol(colMap.savedBy)) fields[colMap.savedBy] = currentEmployeeData.employeeName;
+        if (colMap.remarks && hasCol(colMap.remarks)) fields[colMap.remarks] = rIn.value.trim();
+
+        const numericFallbackFields = { ...fields };
+        if (hasCol(colMap.theory) && String(fields[colMap.theory]).toUpperCase() === 'A') numericFallbackFields[colMap.theory] = 0;
+        if (hasCol(colMap.pract) && String(fields[colMap.pract]).toUpperCase() === 'A') numericFallbackFields[colMap.pract] = 0;
+
+        const rawId = tr.dataset.rowId;
+        const parsedId = (rawId !== undefined && rawId !== '' && /^\d+$/.test(rawId)) ? parseInt(rawId, 10) : rawId;
+
         return {
-            id: parseInt(tr.dataset.rowId, 10),
-            fields: {
-                theory_obt: tObt, practical_obt: pObt, total_obt: totObt,
-                percentage: pct, passed_failed: pf,
-                online_marks_saved_by: currentEmployeeData.employeeName,
-                Remarks: rIn.value.trim()
-            }
+            pkCol: colMap.pk,
+            id: parsedId,
+            matchFilter: {
+                exam_name: examData.exam_name,
+                exam_year: examData.exam_year,
+                exam_month: examData.exam_month,
+                class: examData.class,
+                section: examData.section,
+                subject_name: examData.subject_name,
+                [colMap.roll]: tr.dataset.rollNo
+            },
+            fields,
+            numericFallbackFields
         };
     });
+
     if (hasErr) { showInfoPopup('Validation Error', 'Please correct highlighted marks.', 'error'); return; }
 
     showConfirmation('Update Marks', 'Save all student marks?', async () => {
         const payload = { updates };
         if (!navigator.onLine) {
-            enqueueOfflineAction({ type: 'marks_update', dedupKey: `marks_${updates[0].id}_${Date.now()}`, label: `Marks Update (${updates.length} students)`, payload });
+            enqueueOfflineAction({ type: 'marks_update', dedupKey: `marks_${updates[0].id || updates[0].matchFilter[colMap.roll]}_${Date.now()}`, label: `Marks Update (${updates.length} students)`, payload });
             showSuccessPopup('Saved Offline', 'Marks saved offline and will auto-sync.', () => closeModal(null, true));
             return;
         }
@@ -3538,7 +3650,10 @@ function saveMarksChanges() {
             await executeQueuedAction({ type: 'marks_update', payload });
             showLoader(false);
             showSuccessPopup('Success!', 'Marks updated successfully!', () => closeModal(null, true));
-        } catch (err) { showLoader(false); showInfoPopup('Error', err.message || err, 'error'); }
+        } catch (err) {
+            showLoader(false);
+            showInfoPopup('Error', err.message || err, 'error');
+        }
     }, 'Save Marks', 'btn-success');
 }
 
@@ -3776,6 +3891,7 @@ async function savePaper(sectionType) {
         showSuccessPopup('Success!', 'Paper saved successfully!', () => { closeModal(null, true); loadPaperList(sectionType); });
     } catch (err) { showLoader(false); showInfoPopup('Error', err.message || err, 'error'); }
 }
+
 // =========================================================================
 // 19. ADD VIDEOS MODULE (Videos_link TABLE + MULTI-PLATFORM ADAPTIVE PLAYER)
 // =========================================================================
@@ -3850,7 +3966,6 @@ async function loadVideosList() {
             return;
         }
 
-        // Group Class & Section wise; order groups by newest uploaded video on top, and within each group newest on top
         const groupMap = new Map();
         filtered.forEach((v, idx) => {
             const gKey = `${v.class || '-'} - ${v.section || '-'}`;
@@ -3981,12 +4096,10 @@ function parseVideoSource(rawUrl) {
     const url = normalizeExternalUrl(rawUrl);
     const lower = url.toLowerCase();
 
-    // 1. Direct HTML5 Video Files
     if (/\.(mp4|webm|ogg|mov|m4v)(\?|#|$)/i.test(lower)) {
         return { kind: 'video', src: url, platform: 'Direct Video', defaultPortrait: false, rawUrl: url };
     }
 
-    // 2. YouTube (Watch, Shorts, Live, Embed, youtu.be)
     let ytId = null;
     let isYtShorts = false;
     const ytShortMatch = url.match(/youtube\.com\/shorts\/([a-zA-Z0-9_-]{6,})/i);
@@ -4009,7 +4122,6 @@ function parseVideoSource(rawUrl) {
         };
     }
 
-    // 3. Google Drive
     let gdId = null;
     const gdMatch1 = url.match(/drive\.google\.com\/file\/d\/([a-zA-Z0-9_-]+)/i);
     const gdMatch2 = url.match(/drive\.google\.com\/(?:open|uc)\?.*[?&]?id=([a-zA-Z0-9_-]+)/i);
@@ -4025,7 +4137,6 @@ function parseVideoSource(rawUrl) {
         };
     }
 
-    // 4. Facebook (Videos, Watch, Reels, Share)
     if (lower.includes('facebook.com') || lower.includes('fb.watch')) {
         const isFbReel = lower.includes('/reel/') || lower.includes('/share/r/');
         return {
@@ -4037,7 +4148,6 @@ function parseVideoSource(rawUrl) {
         };
     }
 
-    // 5. Vimeo
     const vimeoMatch = url.match(/vimeo\.com\/(?:video\/)?(\d+)/i);
     if (vimeoMatch) {
         return {
@@ -4050,7 +4160,6 @@ function parseVideoSource(rawUrl) {
         };
     }
 
-    // 6. Dailymotion
     const dmMatch = url.match(/(?:dailymotion\.com\/video\/|dai\.ly\/)([a-zA-Z0-9]+)/i);
     if (dmMatch) {
         return {
@@ -4062,7 +4171,6 @@ function parseVideoSource(rawUrl) {
         };
     }
 
-    // 7. TikTok
     const ttMatch = url.match(/tiktok\.com\/@[^/]+\/video\/(\d+)/i);
     if (ttMatch) {
         return {
@@ -4074,7 +4182,6 @@ function parseVideoSource(rawUrl) {
         };
     }
 
-    // 8. Instagram Reels / Posts
     const igMatch = url.match(/instagram\.com\/(reel|p|tv)\/([a-zA-Z0-9_-]+)/i);
     if (igMatch) {
         const isIgReel = igMatch[1].toLowerCase() === 'reel';
@@ -4087,7 +4194,6 @@ function parseVideoSource(rawUrl) {
         };
     }
 
-    // 9. Generic Fallback for any other platform
     return {
         kind: 'iframe',
         src: url,
@@ -4143,7 +4249,6 @@ function playVideoModal(cacheIdx) {
 
     showModal(`<i class="fas fa-play-circle"></i> ${descTitle}`, bodyHtml, true, false);
 
-    // Auto-detect orientation for HTML5 direct video
     const vEl = $('html5-video-player');
     if (vEl) {
         vEl.addEventListener('loadedmetadata', () => {
@@ -4153,7 +4258,6 @@ function playVideoModal(cacheIdx) {
         });
     }
 
-    // Auto-detect orientation for YouTube / Vimeo via oEmbed dimensions
     if (parsed.oembedUrl) {
         fetch(parsed.oembedUrl)
             .then(r => r.ok ? r.json() : null)
